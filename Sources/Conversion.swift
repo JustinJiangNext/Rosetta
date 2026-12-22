@@ -3,26 +3,6 @@ import ImageIO
 
 typealias ProgressUpdate = @MainActor @Sendable (Double) -> Void
 
-/// Read the input duration and timestamp records from the same FFmpeg process.
-private struct EncodeLog {
-    var error: String?
-    private var duration = 0.0
-
-    /// Reserve 100% for successful verification. Unknown durations advance on file completion.
-    mutating func read(_ line: String) -> Double? {
-        if error == nil, line.contains("[error]") || line.contains("[fatal]") {
-            error = line
-        }
-        if line.hasPrefix("[info]   Duration: ") {
-            let time = line.dropFirst("[info]   Duration: ".count).prefix { $0 != "," }
-            duration = time.split(separator: ":").reduce(0) { $0 * 60 + (Double($1) ?? 0) }
-        }
-        guard duration > 0, line.hasPrefix("out_time_us="),
-              let us = Double(line.dropFirst("out_time_us=".count)) else { return nil }
-        return min(0.99, max(0, us / (duration * 1_000_000)))
-    }
-}
-
 /// Use the same Homebrew binary in Finder and in tests, preferring the full codec set.
 func ffmpegExecutable() throws -> URL {
     let paths = ["/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg", "/usr/local/opt/ffmpeg-full/bin/ffmpeg",
@@ -33,33 +13,107 @@ func ffmpegExecutable() throws -> URL {
     return URL(fileURLWithPath: path)
 }
 
-/// Drain diagnostics throughout the encode and stop the child process on cancellation.
-private func ffmpeg(_ arguments: [String], progress: ProgressUpdate? = nil) async throws {
+/// Drain diagnostics independently so FFmpeg's machine-readable output stays clean.
+private func run<T>(_ tool: URL, _ arguments: [String], read: (FileHandle) async throws -> T) async throws -> T {
     let process = Process()
-    let diagnostics = Pipe()
-    let logging = progress == nil ? ["-loglevel", "level+error"] : ["-loglevel", "level+info", "-progress", "pipe:2"]
-    process.executableURL = try ffmpegExecutable()
-    process.arguments = ["-nostdin", "-hide_banner", "-nostats", "-xerror", "-abort_on", "empty_output"] + logging + arguments
-    process.standardError = diagnostics
-    process.standardOutput = FileHandle.nullDevice
+    let output = Pipe(), errors = Pipe()
+    process.executableURL = tool
+    process.arguments = arguments
+    process.standardOutput = output
+    process.standardError = errors
+    // The async reader can resume on a different run loop from the one that launched the child.
+    let (exit, signal) = AsyncStream<Int32>.makeStream()
+    process.terminationHandler = { signal.yield($0.terminationStatus); signal.finish() }
     try Task.checkCancellation()
     try process.run()
-    try await withTaskCancellationHandler {
-        var log = EncodeLog()
-        var pending = Data()
-        while case let chunk = diagnostics.fileHandleForReading.availableData, !chunk.isEmpty {
-            pending.append(chunk)
-            while let end = pending.firstIndex(of: 10) {
-                let line = String(decoding: pending[..<end], as: UTF8.self)
-                pending.removeSubrange(...end)
-                if let fraction = log.read(line) { await progress?(fraction) }
-            }
-        }
-        process.waitUntilExit()
+    return try await withTaskCancellationHandler {
+        async let diagnostics = errors.fileHandleForReading.readToEnd()
+        let result = try await read(output.fileHandleForReading)
+        let message = try await diagnostics ?? Data()
+        let status = await exit.first { _ in true }
         try Task.checkCancellation()
-        if process.terminationStatus != 0 { throw Problem(log.error ?? "FFmpeg failed.") }
+        if status != 0 {
+            let lines = String(decoding: message, as: UTF8.self).split(separator: "\n")
+            let error = lines.first { $0.contains("[error]") || $0.contains("[fatal]") } ?? lines.first
+            throw Problem(error.map(String.init) ?? "\(tool.lastPathComponent) failed.")
+        }
+        return result
     } onCancel: {
         if process.isRunning { process.terminate() }
+    }
+}
+
+/// Probe once for both stream selection and the duration of the input timeline.
+struct MediaInfo: Decodable {
+    /// Container timing can be absent for elementary streams.
+    struct Container: Decodable { let duration: String? }
+
+    /// Read only the stream fields used for copying and timing.
+    struct Track: Decodable {
+        let codecType: String
+        let codecName: String?
+        let sampleRate: String?
+        let duration: String?
+        let disposition: [String: Int]?
+    }
+    let streams: [Track]
+    let format: Container?
+
+    /// Match FFmpeg's 0:V:0 mapping, which skips album art and thumbnails.
+    var video: Track? {
+        streams.first { $0.codecType == "video" && $0.disposition?.values.contains(1) != true }
+    }
+
+    /// Prefer the container duration and fall back to the longest reported stream.
+    var duration: Double? {
+        if let seconds = format?.duration.flatMap(Double.init), seconds > 0, seconds.isFinite { return seconds }
+        return streams.compactMap { $0.duration.flatMap(Double.init) }.filter { $0 > 0 && $0.isFinite }.max()
+    }
+
+    /// Missing metadata disables copying and time estimates, leaving normal encoding available.
+    static func probe(_ input: URL) async throws -> MediaInfo {
+        let tool = try ffmpegExecutable().deletingLastPathComponent().appendingPathComponent("ffprobe")
+        let fields = "format=duration:stream=codec_type,codec_name,sample_rate,duration"
+            + ":stream_disposition=attached_pic,timed_thumbnails,still_image"
+        let data = try await run(tool, ["-v", "error", "-show_entries", fields, "-of", "json", input.path]) {
+            try $0.readToEnd() ?? Data()
+        }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(MediaInfo.self, from: data)
+    }
+}
+
+/// Accept only increasing output timestamps. Completion belongs to the verified file install.
+struct EncodeProgress {
+    let duration: Double?
+    private(set) var fraction = 0.0
+
+    /// Reject malformed, duplicate and regressing timestamps across encoder retries.
+    mutating func read(_ line: String) -> Double? {
+        guard let duration, duration > 0, line.hasPrefix("out_time_us="),
+              let us = Double(line.dropFirst("out_time_us=".count)), us.isFinite else { return nil }
+        let next = min(0.99, us / 1_000_000 / duration)
+        guard next > fraction else { return nil }
+        fraction = next
+        return next
+    }
+}
+
+/// Read complete progress lines as FFmpeg emits them, including the final short-file report.
+private func ffmpeg(_ arguments: [String], progress: ((String) async -> Void)? = nil) async throws {
+    var options = ["-nostdin", "-v", "level+error", "-nostats", "-xerror", "-abort_on", "empty_output"]
+    if progress != nil { options += ["-stats_period", "0.15", "-progress", "pipe:1"] }
+    try await run(ffmpegExecutable(), options + arguments) { output in
+        var pending = Data()
+        while case let chunk = output.availableData, !chunk.isEmpty {
+            guard let progress else { continue }
+            pending.append(chunk)
+            while let end = pending.firstIndex(of: 10) {
+                await progress(String(decoding: pending[..<end], as: UTF8.self))
+                pending.removeSubrange(...end)
+            }
+        }
     }
 }
 
@@ -77,11 +131,11 @@ extension Output {
                 last = fraction
                 progress(min(total, 1))
             }
-            defer { if !Task.isCancelled { update(1) } }
             do {
                 _ = try await convert(file, progress: update)
                 return nil
             } catch {
+                if !Task.isCancelled { update(1) }
                 return "\(file.path)\n\(error.localizedDescription)"
             }
         }
@@ -96,11 +150,13 @@ extension Output {
         }
     }
 
-    /// Encode into private storage. Retry failed Apple hardware encodes on the CPU.
-    private func encode(_ input: URL, to temporary: URL, progress: ProgressUpdate?) async throws {
-        let start = ["-y", "-i", input.path] + streams
-        let end = ["-f", format.muxer, temporary.path]
-        if format.videos.isEmpty { return try await ffmpeg(start + end, progress: progress) }
+    /// Copy video without filters or decoder setup. Only encoding uses VideoToolbox and CPU fallback.
+    private func encode(_ input: URL, to file: URL, mapping: [String], progress: ((String) async -> Void)?) async throws {
+        let start = ["-y", "-i", input.path] + mapping
+        let end = ["-f", format.muxer, file.path]
+        if format.videos.isEmpty || mapping.contains("-c:v") {
+            return try await ffmpeg(start + end, progress: progress)
+        }
         if let hardware = video.hardware {
             do {
                 return try await ffmpeg(["-hwaccel", "auto"] + start + hardware + end, progress: progress)
@@ -111,6 +167,24 @@ extension Output {
         do { try await ffmpeg(start + video.software + end, progress: progress) }
         catch let error as Problem where format == .mxf && error.message.contains("Unsupported frame rate") {
             try await ffmpeg(start + video.software + ["-r", "30"] + end, progress: progress)
+        }
+    }
+
+    /// Retry without copying if a muxer rejects the source profile or the result cannot be read.
+    private func render(_ input: URL, to file: URL, progress: ProgressUpdate?) async throws {
+        let info = try? await MediaInfo.probe(input)
+        try Task.checkCancellation()
+        var meter = EncodeProgress(duration: info?.duration)
+        let receive: (String) async -> Void = { line in
+            if let fraction = meter.read(line) { await progress?(fraction) }
+        }
+        let mapping = streams(copying: info)
+        do {
+            try await encode(input, to: file, mapping: mapping, progress: receive)
+            try await verify(file)
+        } catch is Problem where mapping.contains("copy") {
+            try await encode(input, to: file, mapping: streams(copying: nil), progress: receive)
+            try await verify(file)
         }
     }
 
@@ -136,14 +210,15 @@ extension Output {
         let temporary = folder.appendingPathComponent("output.\(format.ext)")
         let original = try source.snapshot()
         let input = try source.ffmpegInput(in: folder)
-        try await encode(input, to: temporary, progress: progress)
-        try await verify(temporary)
+        try await render(input, to: temporary, progress: progress)
         try Task.checkCancellation()
         let replacing = replace && (!format.isSubtitle || source.isSubtitle)
         if replacing, try source.snapshot() != original {
             throw Problem("The source changed during conversion. It was left untouched.")
         }
-        return try source.install(temporary, replacing: replacing)
+        let saved = try source.install(temporary, replacing: replacing)
+        await progress?(1)
+        return saved
     }
 }
 

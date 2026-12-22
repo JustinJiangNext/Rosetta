@@ -54,9 +54,13 @@ Rosetta prefers `ffmpeg-full` for encoders such as WebP and Vorbis. It also reco
 > [!IMPORTANT]
 > **Replace originals in place** is on by default. Uncheck it to save copies beside the originals. For a first run, try a copy of one short clip.
 
+Rosetta inspects each movie with `ffprobe` and automatically copies compatible tracks without re-encoding them. Changing only the container can be a lossless remux. Changing only the audio codec keeps the original video. If the new container rejects a copied track, Rosetta retries with encoding.
+
 Rosetta writes to a temporary folder next to each source and checks that the first frame or subtitle stream can be read. In replacement mode it keeps the base name, changes the extension as needed, and stops if another file already occupies the destination. In copy mode it adds a number to resolve conflicts.
 
-**Cancel** stops unfinished conversions. Completed files stay saved. Each file counts equally toward overall progress.
+Progress uses FFmpeg's output timestamp and the input duration. Short remuxes can finish almost instantly. If the duration is unknown, progress advances when the file finishes. Each file counts equally in a batch.
+
+**Cancel** stops unfinished conversions. Completed files stay saved.
 
 ## Supported formats
 
@@ -78,7 +82,7 @@ See [Format.swift](Sources/Format.swift) for the codec combinations available in
 
 ## Tests
 
-Run `make test` to generate temporary media and exercise the converter. The suite covers nested folders, naming conflicts, cancellation, subtitle extraction, and round trips through every video container and animation format. It samples audio and video pairings across the codec menus.
+Run `make test` to generate temporary media and exercise the converter. The suite compares copied packets byte for byte and checks progress, mixed audio tracks, nested folders, naming conflicts, cancellation, subtitle extraction, and round trips through every video container and animation format. It samples audio and video pairings across the codec menus.
 
 ## License
 

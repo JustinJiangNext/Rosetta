@@ -32,6 +32,76 @@ enum Test {
         try expect(process.terminationStatus == 0, "Fixture creation failed")
     }
 
+    /// Read the encoded packets without container headers or timestamps.
+    static func packets(_ file: URL, _ stream: String) throws -> Data {
+        let raw = file.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: raw) }
+        try generate(["-i", file.path, "-map", "0:\(stream)", "-c", "copy", "-f", "data", raw.path])
+        return try Data(contentsOf: raw)
+    }
+
+    /// A container change must preserve both streams, and a codec change only affects that track.
+    @MainActor
+    static func remux(_ movie: URL) async throws {
+        let video = try packets(movie, "v:0"), audio = try packets(movie, "a:0")
+        var output = Output()
+        output.format = .mov
+        output.replace = false
+        var fractions = [Double]()
+        let copy = try await output.convert(movie) { fractions.append($0) }
+        try expect(try packets(copy, "v:0") == video && packets(copy, "a:0") == audio, "Remux changed packets")
+        try expect(fractions.last == 1 && fractions.dropLast().contains { $0 > 0 && $0 < 1 }, "Missing remux progress")
+
+        output.audio = .pcm
+        let pcm = try await output.convert(movie)
+        try expect(try packets(pcm, "v:0") == video, "Audio change re-encoded video")
+        let info = try await MediaInfo.probe(pcm)
+        try expect(info.streams.contains { $0.codecName == "pcm_s16le" }, "Audio did not change")
+
+        output.audio = .aac
+        output.video = .mpeg4
+        let mpeg = try await output.convert(movie)
+        try expect(try packets(mpeg, "a:0") == audio, "Video change re-encoded audio")
+        let changed = try await MediaInfo.probe(mpeg)
+        try expect(changed.video?.codecName == "mpeg4", "Video did not change")
+    }
+
+    /// Keep matching audio packets even when a second audio track needs encoding.
+    static func mixedAudio(_ movie: URL) async throws {
+        let mixed = movie.deletingLastPathComponent().appendingPathComponent("Mixed.mov")
+        try generate(["-i", movie.path, "-map", "0:v", "-map", "0:a", "-map", "0:a",
+                      "-c", "copy", "-c:a:1", "pcm_s16le", mixed.path])
+        var output = Output()
+        output.replace = false
+        let result = try await output.convert(mixed)
+        let info = try await MediaInfo.probe(result)
+        let audio = info.streams.filter { $0.codecType == "audio" }
+        try expect(audio.map(\.codecName) == ["aac", "aac"], "Missing or mismatched audio track")
+        try expect(try packets(mixed, "a:0") == packets(result, "a:0"), "Re-encoded the matching audio track")
+    }
+
+    /// MXF rejects a 12 fps stream copy. The retry must produce a readable H.264 movie.
+    static func remuxFallback(in folder: URL) async throws {
+        let movie = folder.appendingPathComponent("Slow.mp4")
+        try generate(["-f", "lavfi", "-i", "testsrc2=s=320x240:r=12:d=0.6", "-c:v", "libx264", movie.path])
+        var output = Output()
+        output.format = .mxf
+        output.replace = false
+        let result = try await output.convert(movie)
+        let info = try await MediaInfo.probe(result)
+        try expect(info.video?.codecName == "h264", "MXF retry changed the codec")
+    }
+
+    /// Only valid microsecond timestamps advance the meter, even when a retry restarts at zero.
+    static func progress() throws {
+        var meter = EncodeProgress(duration: 2.5)
+        let lines = ["out_time_us=N/A", "out_time_us=-1", "out_time_us=500000", "out_time_ms=500000",
+                     "out_time_us=500000", "out_time_us=100", "out_time_us=1875000", "out_time_us=2700000", "progress=end"]
+        try expect(lines.compactMap { meter.read($0) } == [0.2, 0.75, 0.99], "Wrong progress or premature completion")
+        var unknown = EncodeProgress(duration: nil)
+        try expect(unknown.read("out_time_us=1000") == nil, "Invented a duration")
+    }
+
     /// Exercise the folder queue, skipped files, failed siblings, cancellation, and low-rate MXF.
     @MainActor
     static func batch(in folder: URL) async throws {
@@ -139,8 +209,12 @@ enum Test {
         defer { try? FileManager.default.removeItem(at: root) }
         let (source, title) = try fixtures(in: root)
         try expect(Set(try URL.media(in: [root, source])) == [source, title], "Wrong scan result")
+        try progress()
         try await replacement(source)
         let (movie, text) = try fixtures(in: root.appendingPathComponent("batch"))
+        try await remux(movie)
+        try await mixedAudio(movie)
+        try await remuxFallback(in: root)
         try await subtitles(movie, text)
         try await batch(in: root.appendingPathComponent("queue"))
         try await roundTrips(movie)

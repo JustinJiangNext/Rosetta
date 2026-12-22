@@ -3,6 +3,17 @@ enum Video: String, CaseIterable {
     case h264 = "H.264", hevc = "H.265", av1 = "AV1", vp8 = "VP8", vp9 = "VP9"
     case mpeg2 = "MPEG-2", mpeg4 = "MPEG-4", proRes = "ProRes", ffv1 = "FFV1"
 
+    /// Match ffprobe codec names independently of the hardware or software encoder.
+    var codec: String {
+        switch self {
+        case .h264: "h264"
+        case .hevc: "hevc"
+        case .mpeg2: "mpeg2video"
+        case .mpeg4: "mpeg4"
+        default: rawValue.lowercased()
+        }
+    }
+
     /// Return nil when this codec has no Apple hardware encoder.
     var hardware: [String]? {
         switch self {
@@ -33,6 +44,14 @@ enum Video: String, CaseIterable {
 enum Audio: String, CaseIterable {
     case aac = "AAC", mp3 = "MP3", opus = "Opus", flac = "FLAC"
     case vorbis = "Vorbis", pcm = "PCM", ac3 = "AC-3"
+
+    /// Only copy PCM when its sample format matches Rosetta's output.
+    var codec: String {
+        switch self {
+        case .pcm, .ac3: encoder
+        default: rawValue.lowercased()
+        }
+    }
 
     var encoder: String {
         switch self {
@@ -111,8 +130,8 @@ struct Output: Equatable {
     var audio = Audio.aac
     var replace = true
 
-    /// Map a single primary picture, optional audio, and compatible text tracks.
-    var streams: [String] {
+    /// Preserve the existing track selection and copy matching streams independently.
+    func streams(copying input: MediaInfo?) -> [String] {
         if format.isSubtitle { return ["-map", "0:s:0", "-c:s", format.muxer] }
         let picture = ["-map", "0:V:0"]
         switch format {
@@ -124,21 +143,51 @@ struct Output: Equatable {
         default: break
         }
 
-        let tracks = format == .flv ? "0:a:0?" : "0:a?"
-        var args = picture + ["-map", tracks, "-c:a", audio.encoder]
-        if format == .mxf { args += ["-ar", "48000"] }
-        if video != .ffv1 && video != .proRes {
+        var args = picture + audioOptions(input) + subtitleOptions(input)
+        if input?.video?.codecName == video.codec {
+            args += ["-c:v", "copy"]
+        } else if video != .ffv1 && video != .proRes {
             args += ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p"]
         }
         if video == .hevc {
             if [.mp4, .mov, .m4v].contains(format) { args += ["-tag:v", "hvc1"] }
             if [.avi, .wmv].contains(format) { args += ["-tag:v", "HEVC"] }
         }
+        return args
+    }
+
+    /// FLV uses just the first audio track. MXF requires 48 kHz PCM.
+    private func audioOptions(_ input: MediaInfo?) -> [String] {
+        let tracks = format == .flv ? "0:a:0?" : "0:a?"
+        var args = ["-map", tracks, "-c:a", audio.encoder]
+        if format == .mxf { args += ["-ar", "48000"] }
+        // An empty FLAC flush packet can repeat the final AVI timestamp.
+        if format == .avi && audio == .flac { args += ["-bsf:a", "noise=drop=not(size)"] }
+        let audioTracks = input?.streams.filter { $0.codecType == "audio" } ?? []
+        for (index, track) in audioTracks.enumerated() {
+            if format == .flv && index > 0 { break }
+            if track.codecName == audio.codec && (format != .mxf || track.sampleRate == "48000") {
+                args += ["-c:a:\(index)", "copy"]
+            }
+        }
+        return args
+    }
+
+    /// Preserve compatible embedded text and convert other captions to the container default.
+    private func subtitleOptions(_ input: MediaInfo?) -> [String] {
+        let codec: String
         switch format {
-        case .mkv: args += ["-map", "0:s?", "-c:s", "ass"]
-        case .webm: args += ["-map", "0:s?", "-c:s", "webvtt"]
-        case .mov, .mp4, .m4v, .threeGP: args += ["-map", "0:s?", "-c:s", "mov_text"]
-        default: break
+        case .mkv: codec = "ass"
+        case .webm: codec = "webvtt"
+        case .mov, .mp4, .m4v, .threeGP: codec = "mov_text"
+        default: return []
+        }
+        var args = ["-map", "0:s?", "-c:s", codec]
+        let captions = input?.streams.filter { $0.codecType == "subtitle" } ?? []
+        for (index, track) in captions.enumerated() {
+            if track.codecName == codec || (format == .mkv && track.codecName == "subrip") {
+                args += ["-c:s:\(index)", "copy"]
+            }
         }
         return args
     }
