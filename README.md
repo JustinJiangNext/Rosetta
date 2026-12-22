@@ -72,7 +72,9 @@ Progress uses FFmpeg's output timestamp and the input duration. Short remuxes ca
 | Animated images | GIF, WebP, APNG |
 | Text subtitles | SRT, ASS, WebVTT |
 
-Rosetta runs up to two multithreaded conversions at once. For H.264, H.265, and ProRes it tries Apple's VideoToolbox and falls back to CPU encoding if needed.
+Rosetta starts a batch with up to two files. While files are waiting, it measures total frames per second across active jobs in three-second windows. It tries one more job at a time, up to half the active CPU count (with a minimum of two). If throughput improves by less than 5%, Rosetta lets the extra job finish and keeps the previous limit for the rest of the batch. Short batches and jobs without frame counts stay at two or fewer.
+
+For H.264, H.265, and ProRes, Rosetta tries Apple's VideoToolbox and falls back to CPU encoding if needed.
 
 - **Movies** use the first video track and available audio tracks. FLV uses only the first audio track. MP4, MKV, MOV, WebM, M4V, and 3GP can also carry embedded text subtitles.
 - **Animations** omit audio. Converting a movie to an animation with replacement enabled removes the source movie.

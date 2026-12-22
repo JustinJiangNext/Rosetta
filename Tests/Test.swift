@@ -100,6 +100,32 @@ enum Test {
         try expect(lines.compactMap { meter.read($0) } == [0.2, 0.75, 0.99], "Wrong progress or premature completion")
         var unknown = EncodeProgress(duration: nil)
         try expect(unknown.read("out_time_us=1000") == nil, "Invented a duration")
+        let counts = ["frame=0", "frame=12", "frame=N/A", "fps=60", "frame=12", "frame=4", "frame=15"]
+        try expect(counts.compactMap { unknown.frameDelta($0) } == [12, 3], "Wrong frame count after retry")
+    }
+
+    /// Compare aggregate FPS over full windows and stop one slot below the plateau.
+    static func concurrency() throws {
+        var queue = BatchConcurrency(processors: 14, now: 0)
+        queue.record(350, at: 1)
+        try expect(queue.limit == 2, "Started a trial before the baseline was ready")
+        queue.record(700, at: 3)
+        try expect(queue.limit == 3, "Did not try a third job at 350 FPS")
+        queue.record(398 * 3, at: 6)
+        try expect(queue.limit == 4, "Did not continue after a meaningful gain")
+        queue.record(405 * 3, at: 9)
+        try expect(queue.limit == 3, "Kept a fourth job for a 1.8% gain")
+        queue.record(398 * 3, at: 12)
+        try expect(queue.limit == 3, "Repeated a rejected trial")
+
+        var bounded = BatchConcurrency(processors: 8, now: 0)
+        for i in 1...4 { bounded.record(300 * i, at: Double(i * 3)) }
+        try expect(bounded.limit == 4, "Exceeded the processor budget")
+
+        var slower = BatchConcurrency(processors: 6, now: 0)
+        slower.record(300, at: 3)
+        slower.record(360, at: 7)
+        try expect(slower.limit == 2, "Ignored a throughput drop in a longer window")
     }
 
     /// Exercise the folder queue, skipped files, failed siblings, cancellation, and low-rate MXF.
@@ -210,6 +236,7 @@ enum Test {
         let (source, title) = try fixtures(in: root)
         try expect(Set(try URL.media(in: [root, source])) == [source, title], "Wrong scan result")
         try progress()
+        try concurrency()
         try await replacement(source)
         let (movie, text) = try fixtures(in: root.appendingPathComponent("batch"))
         try await remux(movie)

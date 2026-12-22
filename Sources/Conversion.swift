@@ -2,6 +2,7 @@ import Foundation
 import ImageIO
 
 typealias ProgressUpdate = @MainActor @Sendable (Double) -> Void
+typealias FrameUpdate = @Sendable (Int) -> Void
 
 /// Use the same Homebrew binary in Finder and in tests, preferring the full codec set.
 func ffmpegExecutable() throws -> URL {
@@ -87,7 +88,15 @@ struct MediaInfo: Decodable {
 /// Accept only increasing output timestamps. Completion belongs to the verified file install.
 struct EncodeProgress {
     let duration: Double?
+    private(set) var frames = 0
     private(set) var fraction = 0.0
+
+    /// Count each output frame once, even if a retry restarts the counter.
+    mutating func frameDelta(_ line: String) -> Int? {
+        guard line.hasPrefix("frame="), let count = Int(line.dropFirst("frame=".count)), count > frames else { return nil }
+        defer { frames = count }
+        return count - frames
+    }
 
     /// Reject malformed, duplicate and regressing timestamps across encoder retries.
     mutating func read(_ line: String) -> Double? {
@@ -98,6 +107,49 @@ struct EncodeProgress {
         fraction = next
         return next
     }
+}
+
+/// Try one more file per three-second sample until aggregate FPS gains less than 5%.
+struct BatchConcurrency {
+    private(set) var limit = 2
+    private let ceiling: Int
+    private var start: TimeInterval
+    private var frames = 0
+    private var baseline = 0.0
+    private var settled = false
+
+    /// Each child has two blocking pipe readers. Bound the number of simultaneous readers.
+    init(processors: Int = ProcessInfo.processInfo.activeProcessorCount,
+         now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        ceiling = max(2, processors / 2)
+        start = now
+    }
+
+    /// Accumulate deltas across files. Retire an unproductive slot when a job next finishes.
+    mutating func record(_ delta: Int, at now: TimeInterval) {
+        guard !settled else { return }
+        frames += delta
+        let elapsed = now - start
+        guard elapsed >= 3 else { return }
+        let fps = Double(frames) / elapsed
+        frames = 0
+        start = now
+        if fps < baseline * 1.05 {
+            limit -= 1
+            settled = true
+        } else if limit < ceiling {
+            baseline = fps
+            limit += 1
+        } else {
+            settled = true
+        }
+    }
+}
+
+/// Wake the scheduler on live FFmpeg reports as well as file completions.
+private enum BatchEvent: Sendable {
+    case frames(Int)
+    case finished(String?)
 }
 
 /// Read complete progress lines as FFmpeg emits them, including the final short-file report.
@@ -118,12 +170,11 @@ private func ffmpeg(_ arguments: [String], progress: ((String) async -> Void)? =
 }
 
 extension Output {
-    /// Run two files at a time. Count each equally and avoid double-counting encoder retries.
+    /// Count each file equally while measuring aggregate frame throughput separately.
     @MainActor
     func batch(_ files: [URL], progress: @escaping ProgressUpdate = { _ in }, report: (String?) -> Void) async {
         var total = 0.0
-        /// Report each completed attempt independently so a failure never blocks its siblings.
-        let run: @MainActor @Sendable (URL) async -> String? = { file in
+        await schedule(files, report: report) { file, frames in
             var last = 0.0
             let update: ProgressUpdate = { fraction in
                 guard fraction > last else { return }
@@ -132,20 +183,39 @@ extension Output {
                 progress(min(total, 1))
             }
             do {
-                _ = try await convert(file, progress: update)
+                _ = try await convert(file, progress: update, frames: frames)
                 return nil
             } catch {
                 if !Task.isCancelled { update(1) }
                 return "\(file.path)\n\(error.localizedDescription)"
             }
         }
-        await withTaskGroup(of: String?.self) { group in
-            var pending = files.dropFirst(2).makeIterator()
-            for file in files.prefix(2) { group.addTask { await run(file) } }
-            for await error in group {
-                if Task.isCancelled { break }
-                report(error)
-                if let file = pending.next() { group.addTask { await run(file) } }
+    }
+
+    /// Fill new slots immediately. A lower limit only delays the next launch.
+    @MainActor
+    private func schedule(_ files: [URL], report: (String?) -> Void,
+                          run: @escaping @MainActor @Sendable (URL, @escaping FrameUpdate) async -> String?) async {
+        let (events, sender) = AsyncStream<BatchEvent>.makeStream()
+        let frames: FrameUpdate = { sender.yield(.frames($0)) }
+        await withDiscardingTaskGroup { group in
+            var policy = BatchConcurrency()
+            var pending = files[...]
+            var active = 0
+            var iterator = events.makeAsyncIterator()
+            while !Task.isCancelled {
+                while active < policy.limit, let file = pending.popFirst() {
+                    group.addTask { sender.yield(.finished(await run(file, frames))) }
+                    active += 1
+                }
+                guard active > 0, let event = await iterator.next(), !Task.isCancelled else { break }
+                switch event {
+                case .frames(let count):
+                    if !pending.isEmpty { policy.record(count, at: ProcessInfo.processInfo.systemUptime) }
+                case .finished(let error):
+                    active -= 1
+                    report(error)
+                }
             }
         }
     }
@@ -171,11 +241,12 @@ extension Output {
     }
 
     /// Retry without copying if a muxer rejects the source profile or the result cannot be read.
-    private func render(_ input: URL, to file: URL, progress: ProgressUpdate?) async throws {
+    private func render(_ input: URL, to file: URL, frames: FrameUpdate?, progress: ProgressUpdate?) async throws {
         let info = try? await MediaInfo.probe(input)
         try Task.checkCancellation()
         var meter = EncodeProgress(duration: info?.duration)
         let receive: (String) async -> Void = { line in
+            if let delta = meter.frameDelta(line) { frames?(delta) }
             if let fraction = meter.read(line) { await progress?(fraction) }
         }
         let mapping = streams(copying: info)
@@ -202,7 +273,7 @@ extension Output {
     }
 
     /// Stage on the same volume. Never delete a video when extracting its subtitles.
-    func convert(_ source: URL, progress: ProgressUpdate? = nil) async throws -> URL {
+    func convert(_ source: URL, progress: ProgressUpdate? = nil, frames: FrameUpdate? = nil) async throws -> URL {
         let manager = FileManager.default
         let folder = source.deletingLastPathComponent().appendingPathComponent(".rosetta-\(UUID())")
         try manager.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -210,7 +281,7 @@ extension Output {
         let temporary = folder.appendingPathComponent("output.\(format.ext)")
         let original = try source.snapshot()
         let input = try source.ffmpegInput(in: folder)
-        try await render(input, to: temporary, progress: progress)
+        try await render(input, to: temporary, frames: frames, progress: progress)
         try Task.checkCancellation()
         let replacing = replace && (!format.isSubtitle || source.isSubtitle)
         if replacing, try source.snapshot() != original {
