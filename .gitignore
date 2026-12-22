@@ -1,0 +1,11 @@
+# Local builds and macOS metadata
+/.build/
+/Rosetta.app/
+.DS_Store
+xcuserdata/
+*.xcuserstate
+
+# Local media and icon source
+/Rosetta Test/
+/Rosetta Stone.webp
+.rosetta-*/
