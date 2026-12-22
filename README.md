@@ -11,19 +11,22 @@ A lightweight macOS app for converting videos, animated images, and subtitles. D
 
 You'll need macOS 14 or later, Swift 6, and [Homebrew](https://brew.sh/). If you don't have Apple's Command Line Tools, run `xcode-select --install` and finish the installation first.
 
-Run these commands once. Homebrew installs [ffmpeg-full](https://formulae.brew.sh/formula/ffmpeg-full), then builds and signs Rosetta locally.
+Run these commands once. Homebrew installs [ffmpeg-full](https://formulae.brew.sh/formula/ffmpeg-full), builds and signs Rosetta locally, and adds a shortcut to **Applications**.
 
 ```sh
 brew tap justinjiangnext/rosetta https://github.com/JustinJiangNext/Rosetta.git
-brew install justinjiangnext/rosetta/rosetta
+brew install justinjiangnext/rosetta/rosetta justinjiangnext/rosetta/rosetta-app
 ```
 
-Run `rosetta` in Terminal to open the app. To launch it from the Dock, right-click its icon while it's open and choose **Options → Keep in Dock**.
+Open **Finder → Applications → Rosetta**. To keep it in the Dock, right-click its icon while it's open and choose **Options → Keep in Dock**. The `rosetta` Terminal command also works.
+
+Already installed the formula? Run `brew update` followed by `brew install --cask justinjiangnext/rosetta/rosetta-app` to add just the shortcut. It follows upgrades and leaves any existing app with the same name untouched.
 
 | Task | Command |
 | --- | --- |
 | Update | `brew upgrade justinjiangnext/rosetta/rosetta` |
-| Uninstall | `brew uninstall justinjiangnext/rosetta/rosetta` |
+| Remove the shortcut | `brew uninstall --cask justinjiangnext/rosetta/rosetta-app` |
+| Uninstall the app after removing the shortcut | `brew uninstall justinjiangnext/rosetta/rosetta` |
 | Remove the tap after uninstalling | `brew untap justinjiangnext/rosetta` |
 
 ## Build from source
