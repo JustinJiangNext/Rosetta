@@ -1,6 +1,6 @@
 # Install the license and a Finder shortcut to the locally built formula.
 cask "rosetta-app" do
-  version "1.0"
+  version "1.1"
   sha256 "971bc5bf50ee8a490186e57a8c580d45c0cce3cee5077cfd99f509b7cea1bfbf"
 
   url "https://raw.githubusercontent.com/JustinJiangNext/Rosetta/v#{version}/LICENSE"
