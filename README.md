@@ -7,9 +7,28 @@ A lightweight macOS app for converting videos, animated images, and subtitles. D
   <a href="docs/images/conversion.png"><img src="docs/images/conversion.png" width="49%" alt="A MOV file ready to convert to MP4 with H.264 video and AAC audio"></a>
 </p>
 
-## Build on your Mac
+## Install with Homebrew
 
 You'll need macOS 14 or later, Swift 6, and [Homebrew](https://brew.sh/). If you don't have Apple's Command Line Tools, run `xcode-select --install` and finish the installation first.
+
+Run these commands once. Homebrew installs [ffmpeg-full](https://formulae.brew.sh/formula/ffmpeg-full), then builds and signs Rosetta locally.
+
+```sh
+brew tap justinjiangnext/rosetta https://github.com/JustinJiangNext/Rosetta.git
+brew install justinjiangnext/rosetta/rosetta
+```
+
+Run `rosetta` in Terminal to open the app. To launch it from the Dock, right-click its icon while it's open and choose **Options → Keep in Dock**.
+
+| Task | Command |
+| --- | --- |
+| Update | `brew upgrade justinjiangnext/rosetta/rosetta` |
+| Uninstall | `brew uninstall justinjiangnext/rosetta/rosetta` |
+| Remove the tap after uninstalling | `brew untap justinjiangnext/rosetta` |
+
+## Build from source
+
+To work on the latest code yourself, clone the repository and run the Makefile.
 
 ```sh
 git clone https://github.com/JustinJiangNext/Rosetta.git
@@ -21,7 +40,7 @@ open Rosetta.app
 
 `make` builds and signs the app locally for your Mac. You can move **Rosetta.app** into Applications. Keep FFmpeg installed.
 
-Rosetta prefers [ffmpeg-full](https://formulae.brew.sh/formula/ffmpeg-full) for encoders such as WebP and Vorbis. It also recognizes a standard Homebrew FFmpeg installation under `/opt/homebrew` or `/usr/local`. Available codecs depend on your FFmpeg build.
+Rosetta prefers `ffmpeg-full` for encoders such as WebP and Vorbis. It also recognizes a standard Homebrew FFmpeg installation under `/opt/homebrew` or `/usr/local`. Available codecs depend on your FFmpeg build.
 
 ## Convert files
 
