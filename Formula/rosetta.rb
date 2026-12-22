@@ -2,8 +2,8 @@
 class Rosetta < Formula
   desc "Convert videos, animated images, and subtitles on macOS"
   homepage "https://github.com/JustinJiangNext/Rosetta"
-  url "https://github.com/JustinJiangNext/Rosetta/archive/refs/tags/v1.1.tar.gz"
-  sha256 "6cde42b07ada41d4ffa960d377620c3c6f41b5d964c163f93753d5949344519c"
+  url "https://github.com/JustinJiangNext/Rosetta/archive/refs/tags/v1.2.tar.gz"
+  sha256 "8b2aed02a8b8d31d1602a012ffd3be63d7bba324a436cab70f67dff380c6134a"
   license :cannot_represent # MIT + NO CLAUDE (MITNC-1.0)
 
   depends_on "ffmpeg-full"
